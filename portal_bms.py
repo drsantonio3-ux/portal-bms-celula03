@@ -148,6 +148,7 @@ from checklist_brasil import renderizar_checklist_brasil, CATEGORIA_MEDICACAO, C
 from leitura_packing import extrair_dados_packing_para_email, OCR_DISPONIVEL
 from gerador_email import montar_html_gerador
 from tabela_programacao import html_tabela_programacao
+from filtro_pico import html_filtro_pico
 
 
 # --- CONFIGURAÇÕES DA PÁGINA ---
@@ -462,7 +463,7 @@ def carregar_dados_sheets():
 df_estoque, df_te = carregar_dados_sheets()
 
 # --- NAVEGAÇÃO ---
-if "pagina_atual" not in st.session_state or st.session_state.pagina_atual not in ("automacao", "bms_brasil", "email", "tabela_programacao"):
+if "pagina_atual" not in st.session_state or st.session_state.pagina_atual not in ("automacao", "bms_brasil", "email", "tabela_programacao", "filtro_pico"):
     st.session_state.pagina_atual = "automacao"
 
 # --- BARRA LATERAL ---
@@ -490,6 +491,7 @@ with st.sidebar:
         ("bms_brasil", "🇧🇷  BMS Brasil - Solicitações"),
         ("email", "📧  Gerador de E-mail (GR)"),
         ("tabela_programacao", "🗓️  Tabela de Coleta e Entrega"),
+        ("filtro_pico", "📏  Filtro de Pico (Metragem)"),
     ]
     for chave, rotulo in paginas_menu:
         ativa = st.session_state.pagina_atual == chave
@@ -1127,3 +1129,17 @@ elif st.session_state.pagina_atual == "tabela_programacao":
     )
 
     components.html(html_tabela_programacao(), height=1150, scrolling=True)
+
+# ==========================================
+# PÁGINA: FILTRO DE PICO (METRAGEM)
+# ==========================================
+elif st.session_state.pagina_atual == "filtro_pico":
+
+    banner(
+        "📏 Filtro de Pico — Metragem",
+        "Solte o <b>relatório de metragem do mês (.xlsx)</b> e baixe a planilha com <b>uma linha por estudo e área</b>, "
+        "trazendo a maior quantidade (o <b>pico</b>) que aquele par atingiu no período. "
+        "A planilha é lida dentro do seu navegador — nada é enviado para o servidor.",
+    )
+
+    components.html(html_filtro_pico(), height=1500, scrolling=True)
