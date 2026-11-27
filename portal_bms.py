@@ -39,6 +39,7 @@ FICHAS_SEGURANCA = [
 ]
 
 # --- Módulos do portal (arquivos na mesma pasta deste) ---
+from checklist_particularidades import renderizar_checklist_particularidades
 from checklist_brasil import renderizar_checklist_brasil, CATEGORIA_MEDICACAO, CATEGORIA_SUPRIMENTO
 from tabela_programacao import html_tabela_programacao
 from filtro_pico import html_filtro_pico
@@ -464,6 +465,7 @@ if st.session_state.pagina_atual == "automacao":
         "Medicação CYTOTOXIC", ["NÃO", "SIM"], index=0, horizontal=True,
         key=f"tags_cito_{chave}", label_visibility="collapsed",
     )
+    escolhidas = []
     if cito_op == "SIM":
         rotulos_cito = [rotulo for _, _, rotulo in FICHAS_SEGURANCA]
         escolhidas = st.multiselect("Qual medicação?", rotulos_cito, key=f"tags_cito_sel_{chave}")
@@ -642,6 +644,28 @@ if st.session_state.pagina_atual == "automacao":
                 linha_copia("PALETE", val_palete)
             with c_dir:
                 linha_copia("ID ITEM", val_id)
+
+    # --- 4) Particularidades (padrão), geradas a partir do pedido acima ---
+    if total_pedido > 0:
+        st.markdown("### ✅ Checklist de Particularidades")
+
+        # Medicação CYTOTOXIC escolhida acima vira o "texto" que o checklist lê
+        nomes_cito = {
+            "Bortezomib (Velcade)": "BORTEZOMIB",
+            "Sprycel / Dasatinib": "SPRYCEL",
+            "Taxol / Paclitaxel": "TAXOL",
+            "Cyclophosphamide / Ciclofosfamida": "CYCLOPHOSPHAMIDE",
+        }
+        texto_cito = " ".join(nomes_cito[r] for r in escolhidas if r in nomes_cito)
+        assinatura_cito = "".join(str(i) for i, (_, _, r) in enumerate(FICHAS_SEGURANCA) if r in escolhidas)
+
+        # O id inclui as quantidades e a medicação: se o pedido mudar, o checklist se refaz
+        id_pedido = f"tags_{chave}_{qtd_tagalert_amb}_{qtd_tagalert_ref}_{qtd_temptale}_{assinatura_cito}"
+
+        renderizar_checklist_particularidades(
+            texto_cito, id_pedido,
+            qtd_temptale, qtd_tagalert_amb, qtd_tagalert_ref, bool(escolhidas),
+        )
 
 # ==========================================
 # PÁGINA: BMS BRASIL - SOLICITAÇÕES
