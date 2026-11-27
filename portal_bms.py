@@ -15,6 +15,31 @@ def extrair_texto_pdf(leitor, separador=""):
     return separador.join([(pagina.extract_text() or "") for pagina in leitor.pages])
 
 
+def normalizar_estudo(texto):
+    return re.sub(r"\s+", "", str(texto)).upper()
+
+
+def buscar_te(estudo_digitado, df_te):
+    """Procura na planilha o(s) TE do estudo digitado. Prefere o estudo idêntico; se não
+    houver, aceita o que contém / está contido (ex.: 'CA088' x 'CA088-1007')."""
+    alvo = normalizar_estudo(estudo_digitado)
+    if not alvo or df_te is None:
+        return []
+    exatos, parciais = [], []
+    for _, row in df_te.iterrows():
+        est = normalizar_estudo(row["Estudo"])
+        te = str(row["TE"]).strip()
+        if not est or not te or te.lower() == "nan":
+            continue
+        if est == alvo:
+            if te not in exatos:
+                exatos.append(te)
+        elif len(est) >= 3 and (alvo in est or est in alvo):
+            if te not in parciais:
+                parciais.append(te)
+    return exatos or parciais
+
+
 def detectar_faixas_newse(texto_upper):
     """Lê a temperatura da NEWSE ('2 A 8ºC', '15 A 25ºC'): limite superior até 8°C =
     Refrigerado; acima disso = Ambiente. Sem \\b depois do 'C' porque a Quantidade às
@@ -451,13 +476,35 @@ if st.session_state.pagina_atual == "automacao":
 
     # --- 1) Quantos loggers ---
     st.markdown("### 🧮 Quantos você precisa?")
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     with c1:
         qtd_tagalert_amb = int(st.number_input("Tag Alert Ambiente", min_value=0, max_value=50, value=0, step=1, key=f"tags_amb_{chave}"))
     with c2:
         qtd_tagalert_ref = int(st.number_input("Tag Alert Refrigerado", min_value=0, max_value=50, value=0, step=1, key=f"tags_ref_{chave}"))
     with c3:
         qtd_temptale = int(st.number_input("TT4 (TempTale)", min_value=0, max_value=50, value=0, step=1, key=f"tags_tt4_{chave}"))
+    with c4:
+        estudo_digitado = st.text_input("Estudo (para achar o TE)", key=f"tags_estudo_{chave}", placeholder="Ex: CA088-1007").strip()
+
+    # --- TE do estudo digitado ---
+    te_resultado = "N/A"
+    if estudo_digitado:
+        if df_te is None:
+            st.warning("⚠️ Planilha de TEs indisponível no momento — não consegui buscar o TE.")
+        else:
+            tes_encontrados = buscar_te(estudo_digitado, df_te)
+            if not tes_encontrados:
+                te_resultado = "NÃO ENCONTRADO"
+                st.warning(f"⚠️ Não encontrei TE para o estudo **{estudo_digitado}** — confira o que foi digitado.")
+            else:
+                te_resultado = " / ".join(tes_encontrados)
+                if len(tes_encontrados) > 1:
+                    st.warning("⚠️ Mais de um TE encontrado para esse estudo — confira qual vale.")
+                c_te, c_te_copia = st.columns([1, 2])
+                with c_te:
+                    st.markdown(card_metrica("TE do estudo", te_resultado), unsafe_allow_html=True)
+                with c_te_copia:
+                    linha_copia("TE DO ESTUDO", te_resultado)
 
     # --- 2) CYTOTOXIC + ficha de segurança ---
     st.markdown("### 🧪 Vai enviar medicação CYTOTOXIC?")
@@ -559,11 +606,7 @@ if st.session_state.pagina_atual == "automacao":
         else:
             components.html("<script>window.parent.onbeforeunload = null;</script>", height=0)
 
-        col_del, col_est = st.columns(2)
-        with col_del:
-            delivery_number = st.text_input("DEL# (Delivery Number) para registro:", key=f"tags_del_{chave}")
-        with col_est:
-            estudo_manual = st.text_input("Estudo / Protocolo (opcional):", key=f"tags_estudo_{chave}")
+        delivery_number = st.text_input("DEL# (Delivery Number) para registro:", key=f"tags_del_{chave}")
 
         col_btn, col_limpar = st.columns(2)
         with col_btn:
@@ -586,8 +629,8 @@ if st.session_state.pagina_atual == "automacao":
                 payload = {
                     "data_uso": datetime.today().strftime('%d/%m/%Y'),
                     "delivery_number": delivery_number,
-                    "estudo": estudo_manual.strip() or "N/A",
-                    "te": "N/A",
+                    "estudo": estudo_digitado or "N/A",
+                    "te": te_resultado,
                     "cidade_destino": "N/A",
                     "itens": [
                         {
@@ -644,6 +687,7 @@ if st.session_state.pagina_atual == "automacao":
                 linha_copia("PALETE", val_palete)
             with c_dir:
                 linha_copia("ID ITEM", val_id)
+                linha_copia("TE DO ESTUDO", te_resultado)
 
     # --- 4) Particularidades (padrão), geradas a partir do pedido acima ---
     if total_pedido > 0:
