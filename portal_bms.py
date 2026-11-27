@@ -15,26 +15,10 @@ def extrair_texto_pdf(leitor, separador=""):
     return separador.join([(pagina.extract_text() or "") for pagina in leitor.pages])
 
 
-def detectar_faixas_tagalert(texto_upper):
-    """Procura faixas 'TEMP 2-8 C' etc. associadas a TAGALERT. Limite superior
-    até 8°C = Refrigerado; acima disso = Ambiente."""
-    tem_ref = False
-    tem_amb = False
-    for m in re.finditer(r"TEMP\s*-?\d+(?:[.,]\d+)?\s*-\s*(\d+(?:[.,]\d+)?)\s*C", texto_upper):
-        janela = texto_upper[m.end(): m.end() + 200]
-        if "TAGALERT" not in janela and "TAG ALERT" not in janela:
-            continue
-        limite_superior = float(m.group(1).replace(",", "."))
-        if limite_superior <= 8:
-            tem_ref = True
-        else:
-            tem_amb = True
-    return tem_ref, tem_amb
-
-
 def detectar_faixas_newse(texto_upper):
-    """Igual à anterior, mas para a NEWSE ('2 A 8ºC', '15 A 25ºC'). Sem \\b depois
-    do 'C' porque a Quantidade às vezes vem colada na temperatura (ex: '2 A 8ºC12')."""
+    """Lê a temperatura da NEWSE ('2 A 8ºC', '15 A 25ºC'): limite superior até 8°C =
+    Refrigerado; acima disso = Ambiente. Sem \\b depois do 'C' porque a Quantidade às
+    vezes vem colada na temperatura (ex: '2 A 8ºC12')."""
     tem_ref = False
     tem_amb = False
     for m in re.finditer(r"(\d+(?:[.,]\d+)?)\s*A\s*(\d+(?:[.,]\d+)?)\s*[°º]?C", texto_upper):
@@ -46,95 +30,7 @@ def detectar_faixas_newse(texto_upper):
     return tem_ref, tem_amb
 
 
-# --- Reconhecimento de medicações citotóxicas (agrupamento de loggers) ---
-# Lookahead negativo em PACLITAXEL para não confundir com PACLITAXEL NAB.
-CITOTOXICOS_REGEX = re.compile(r"BORTEZOMIB|SPRYCEL|DASATINIB|PACLITAXEL(?!\s*NAB)|TAXOL|CYCLOPHOSPHAMIDE|CICLOFOSFAMIDA")
-CITOTOXICO_TEXTO_REGEX = re.compile(r"CYTOTOXIC|CITOT[ÓO]XIC")
-
-# Linha "Quantidade EA Data" que aparece uma vez por item (ex: "8 EA 30-JUN-2027").
-ITEM_ANCHOR_REGEX = re.compile(r"\d+\s*EA\s+\d{1,2}-[A-Z]{3}-\d{4}")
-
-
-def normalizar_faixa_temperatura(bloco_upper):
-    """Extrai e normaliza a faixa/limite de temperatura de UM item."""
-    m = re.search(r"TEMP\s+NOT\s+EXCEED\s+(\d+(?:[.,]\d+)?)\s*C", bloco_upper)
-    if m:
-        return f"NE{m.group(1).replace(',', '.')}"
-    m = re.search(r"TEMP\s*(-?\d+(?:[.,]\d+)?)\s*-\s*(\d+(?:[.,]\d+)?)\s*C", bloco_upper)
-    if m:
-        minv = m.group(1).replace(',', '.')
-        maxv = m.group(2).replace(',', '.')
-        return f"{minv}-{maxv}"
-    return "FAIXA_NAO_IDENTIFICADA"
-
-
-def faixa_e_refrigerada(faixa_normalizada):
-    """True = refrigerado (limite superior <= 8°C), False = ambiente,
-    None = indeterminado (tratado como ambiente)."""
-    try:
-        if faixa_normalizada.startswith("NE"):
-            return float(faixa_normalizada[2:]) <= 8
-        if "-" in faixa_normalizada:
-            return float(faixa_normalizada.split("-", 1)[1]) <= 8
-    except ValueError:
-        pass
-    return None
-
-
-def item_e_citotoxico(bloco_upper):
-    return bool(CITOTOXICO_TEXTO_REGEX.search(bloco_upper)) or bool(CITOTOXICOS_REGEX.search(bloco_upper))
-
-
-def analisar_itens_packing(texto_upper):
-    """Divide a Packing List em blocos por item e extrai, para cada um, o
-    dispositivo (TempTale ou Tag Alert), se é citotóxico e a faixa de temperatura."""
-    posicoes = list(ITEM_ANCHOR_REGEX.finditer(texto_upper))
-    itens = []
-    for i, m in enumerate(posicoes):
-        fim_bloco = posicoes[i + 1].start() if i + 1 < len(posicoes) else len(texto_upper)
-        bloco = texto_upper[m.end():fim_bloco]
-
-        dispositivo = None
-        if "TEMPTALE" in bloco or "TT4" in bloco:
-            dispositivo = "TEMPTALE"
-        elif "TAGALERT" in bloco or "TAG ALERT" in bloco:
-            dispositivo = "TAGALERT"
-        if dispositivo is None:
-            continue
-
-        itens.append({
-            "dispositivo": dispositivo,
-            "citotoxico": item_e_citotoxico(bloco),
-            "faixa": normalizar_faixa_temperatura(bloco),
-        })
-    return itens
-
-
-def agrupar_loggers_necessarios(itens):
-    """Decide quantos loggers de cada tipo são necessários: itens do mesmo
-    dispositivo, mesma faixa e mesmo status de citotóxico dividem 1 logger;
-    citotóxicos nunca dividem caixa com não citotóxicos.
-    Retorna (qtd_temptale, qtd_tagalert_amb, qtd_tagalert_ref, tem_citotoxico)."""
-    grupos_temptale = set()
-    grupos_tagalert = set()
-    tem_citotoxico = False
-
-    for item in itens:
-        if item["citotoxico"]:
-            tem_citotoxico = True
-        if item["dispositivo"] == "TEMPTALE":
-            grupos_temptale.add((item["citotoxico"], item["faixa"]))
-        else:
-            refrigerado = faixa_e_refrigerada(item["faixa"])
-            categoria = "REF" if refrigerado else "AMB"
-            grupos_tagalert.add((item["citotoxico"], categoria))
-
-    qtd_tagalert_amb = sum(1 for _, cat in grupos_tagalert if cat == "AMB")
-    qtd_tagalert_ref = sum(1 for _, cat in grupos_tagalert if cat == "REF")
-    return len(grupos_temptale), qtd_tagalert_amb, qtd_tagalert_ref, tem_citotoxico
-
-
-# --- Fichas de segurança obrigatórias (só existem para estas 4 medicações) ---
+# --- Fichas de segurança (as 4 medicações CYTOTOXIC) ---
 FICHAS_SEGURANCA = [
     (re.compile(r"BORTEZOMIB"), "fichas_seguranca/ficha_bortezomib.pdf", "Bortezomib (Velcade)"),
     (re.compile(r"SPRYCEL|DASATINIB"), "fichas_seguranca/ficha_sprycel_dasatinib.pdf", "Sprycel / Dasatinib"),
@@ -143,16 +39,13 @@ FICHAS_SEGURANCA = [
 ]
 
 # --- Módulos do portal (arquivos na mesma pasta deste) ---
-from checklist_particularidades import renderizar_checklist_particularidades
 from checklist_brasil import renderizar_checklist_brasil, CATEGORIA_MEDICACAO, CATEGORIA_SUPRIMENTO
-from leitura_packing import extrair_dados_packing_para_email, OCR_DISPONIVEL
-from gerador_email import montar_html_gerador
 from tabela_programacao import html_tabela_programacao
 from filtro_pico import html_filtro_pico
 
 
 # --- CONFIGURAÇÕES DA PÁGINA ---
-st.set_page_config(page_title="DRS Group | BMS Operations", layout="wide", page_icon="🏢")
+st.set_page_config(page_title="APENAS TAGS - ANTONIO", layout="wide", page_icon="🏢")
 
 # --- TEMA: PRETO, CINZA E LARANJA ---
 st.markdown("""
@@ -368,11 +261,11 @@ def tela_login(mostrar_erro):
             st.markdown("""
                 <div class="drs-login-topo"></div>
                 <div style="padding: 22px 18px 6px 18px;">
-                    <div class="drs-login-badge">DRS</div>
-                    <p class="drs-login-title">DRS GROUP</p>
-                    <p class="drs-login-subtitle">🧬 Célula 03 · BMS Operations</p>
-                    <p class="drs-login-desc">Painel interno de automação de Packing List, controle de<br>
-                    estoque e geração de e-mails.<br>Acesso restrito à equipe autorizada.</p>
+                    <div class="drs-login-badge">TAG</div>
+                    <p class="drs-login-title">APENAS TAGS - ANTONIO</p>
+                    <p class="drs-login-subtitle">🏷️ Tag Alert · TT4</p>
+                    <p class="drs-login-desc">Painel interno de retirada de Tag Alert e TT4,<br>
+                    ficha de segurança e rotinas BMS.<br>Acesso restrito à equipe autorizada.</p>
                 </div>
             """, unsafe_allow_html=True)
             st.text_input(
@@ -381,7 +274,7 @@ def tela_login(mostrar_erro):
             )
             if mostrar_erro:
                 st.error("❌ Credencial inválida. Acesso negado.")
-            st.markdown("<div class='drs-login-footer'>Acesso restrito · Uso interno DRS Group</div>", unsafe_allow_html=True)
+            st.markdown("<div class='drs-login-footer'>Acesso restrito · Uso interno</div>", unsafe_allow_html=True)
 
 
 def senha_inserida_callback():
@@ -420,6 +313,8 @@ if "solicitacoes_brasil_registradas" not in st.session_state:
     st.session_state.solicitacoes_brasil_registradas = {}  # arquivo_id -> {itens, data_uso}
 if "brasil_uploader_key" not in st.session_state:
     st.session_state.brasil_uploader_key = 0
+if "tags_form_key" not in st.session_state:
+    st.session_state.tags_form_key = 0
 
 # --- CARREGAR DADOS E ESTOQUE ---
 @st.cache_data(ttl=1)
@@ -463,15 +358,14 @@ def carregar_dados_sheets():
 df_estoque, df_te = carregar_dados_sheets()
 
 # --- NAVEGAÇÃO ---
-if "pagina_atual" not in st.session_state or st.session_state.pagina_atual not in ("automacao", "bms_brasil", "email", "tabela_programacao", "filtro_pico"):
+if "pagina_atual" not in st.session_state or st.session_state.pagina_atual not in ("automacao", "bms_brasil", "tabela_programacao", "filtro_pico"):
     st.session_state.pagina_atual = "automacao"
 
 # --- BARRA LATERAL ---
 with st.sidebar:
     st.markdown("""
         <div style='text-align: left; padding: 4px 0 10px 0; border-bottom: 1px solid #2f2f2f; margin-bottom: 14px;'>
-            <h1 style='color: #ffffff !important; font-size: 32px; line-height: 0.9; margin: 0; font-family: "Inter", Arial, sans-serif; font-weight: 800; letter-spacing: -1px;'>DRS <span style="color:#f28c1b;">GROUP</span></h1>
-            <p style="margin: 4px 0 0 0; font-size: 10px; color: #9ca3af; font-weight: 700; letter-spacing: 1.5px;">BMS OPERATIONS</p>
+            <h1 style='color: #ffffff !important; font-size: 26px; line-height: 1.0; margin: 0; font-family: "Inter", Arial, sans-serif; font-weight: 800; letter-spacing: -0.5px;'>APENAS TAGS<br><span style="color:#f28c1b;">- ANTONIO</span></h1>
         </div>
     """, unsafe_allow_html=True)
 
@@ -487,9 +381,8 @@ with st.sidebar:
 
     bloqueado = st.session_state.alocacao_pendente
     paginas_menu = [
-        ("automacao", "📦  Automação de Packing List"),
+        ("automacao", "🏷️  Tags e Ficha de Segurança"),
         ("bms_brasil", "🇧🇷  BMS Brasil - Solicitações"),
-        ("email", "📧  Gerador de E-mail (GR)"),
         ("tabela_programacao", "🗓️  Tabela de Coleta e Entrega"),
         ("filtro_pico", "📏  Filtro de Pico (Metragem)"),
     ]
@@ -542,307 +435,213 @@ def linha_copia(rotulo, valor, altura=45):
 
 
 # ==========================================
-# PÁGINA: AUTOMAÇÃO DE PACKING LIST
+# PÁGINA: TAGS — Tag Alert, TT4 e Ficha de Segurança
 # ==========================================
 
 if st.session_state.pagina_atual == "automacao":
 
     banner(
-        "📦 Automação de Packing List (SLA e Estoque)",
-        "Faça o upload do <b>Packing List (PDF)</b> para extração imediata de dados. O sistema realiza a sugestão automática de "
-        "<b>ativos logísticos</b>, cálculo exato do <b>SLA de entrega</b> (considerando dias úteis) e a "
-        "<b>baixa de estoque ao vivo na planilha</b>.",
+        "🏷️ Tag Alert, TT4 e Ficha de Segurança",
+        "Informe <b>quantos Tag Alert e TT4</b> você precisa e se vai enviar <b>medicação CYTOTOXIC</b>. "
+        "O portal separa os loggers no estoque, faz a <b>baixa na planilha</b> e traz a <b>ficha de segurança</b> quando for o caso.",
     )
 
-    FERIADOS = [datetime(2026, 9, 7).date()]
-    def is_dia_util(data): return data.weekday() < 5 and data not in FERIADOS
-    def proximo_dia_util(data_atual):
-        proximo_dia = data_atual + timedelta(days=1)
-        while not is_dia_util(proximo_dia): proximo_dia += timedelta(days=1)
-        return proximo_dia
-    def somar_dias_uteis(data_inicio, dias):
-        data_atual = data_inicio
-        dias_adicionados = 1
-        while dias_adicionados < dias:
-            data_atual = proximo_dia_util(data_atual)
-            dias_adicionados += 1
-        return data_atual
+    chave = st.session_state.tags_form_key
 
-    col_pdf, col_data = st.columns([3, 1])
-    with col_pdf:
-        arquivo_pdf = st.file_uploader(
-            "📥 Arraste o PDF da Packing List aqui",
-            type=["pdf"],
-            key=f"packing_{st.session_state.packing_uploader_key}",
-        )
-    with col_data: data_recebimento = st.date_input("Data de Recebimento", datetime.today())
+    # --- 1) Quantos loggers ---
+    st.markdown("### 🧮 Quantos você precisa?")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        qtd_tagalert_amb = int(st.number_input("Tag Alert Ambiente", min_value=0, max_value=50, value=0, step=1, key=f"tags_amb_{chave}"))
+    with c2:
+        qtd_tagalert_ref = int(st.number_input("Tag Alert Refrigerado", min_value=0, max_value=50, value=0, step=1, key=f"tags_ref_{chave}"))
+    with c3:
+        qtd_temptale = int(st.number_input("TT4 (TempTale)", min_value=0, max_value=50, value=0, step=1, key=f"tags_tt4_{chave}"))
 
-    if arquivo_pdf is None:
-        # Sem PDF: nada foi retirado do estoque, então a navegação não precisa ficar travada.
-        st.session_state.alocacao_pendente = False
-
-    if arquivo_pdf is not None:
-        leitor = PdfReader(arquivo_pdf)
-        texto_upper = extrair_texto_pdf(leitor).upper()
-
-        estudo_encontrado = "NÃO IDENTIFICADO"
-        match_protocolo = re.search(r"PROTOCOL\s*NUMBER\s*[:\s]*([A-Z0-9\-\/]+)", texto_upper)
-        if match_protocolo: estudo_encontrado = match_protocolo.group(1).split('/')[0].strip()
+    # --- 2) CYTOTOXIC + ficha de segurança ---
+    st.markdown("### 🧪 Vai enviar medicação CYTOTOXIC?")
+    cito_op = st.radio(
+        "Medicação CYTOTOXIC", ["NÃO", "SIM"], index=0, horizontal=True,
+        key=f"tags_cito_{chave}", label_visibility="collapsed",
+    )
+    if cito_op == "SIM":
+        rotulos_cito = [rotulo for _, _, rotulo in FICHAS_SEGURANCA]
+        escolhidas = st.multiselect("Qual medicação?", rotulos_cito, key=f"tags_cito_sel_{chave}")
+        fichas_encontradas = [(path, rotulo) for _, path, rotulo in FICHAS_SEGURANCA if rotulo in escolhidas]
+        if not escolhidas:
+            st.info("Escolha a medicação para trazer a ficha de segurança.")
         else:
-            for palavra in texto_upper.split():
-                if palavra.startswith("CA") and "-" in palavra:
-                    estudo_encontrado = palavra.split('/')[0].strip(); break
-
-        te_resultado = "NÃO ENCONTRADO"
-        if df_te is not None:
-            for idx, row in df_te.iterrows():
-                if estudo_encontrado in str(row['Estudo']).upper():
-                    te_resultado = str(row['TE']).strip(); break
-
-        # --- Análise por item (quantos loggers de cada tipo são realmente necessários) ---
-        itens_detectados = analisar_itens_packing(texto_upper)
-
-        if itens_detectados:
-            qtd_temptale, qtd_tagalert_amb, qtd_tagalert_ref, tem_citotoxico = agrupar_loggers_necessarios(itens_detectados)
-        else:
-            # Formato não reconhecido: usa o modelo antigo como rede de segurança.
-            tem_temptale_doc = "TEMPTALE" in texto_upper or "TT4" in texto_upper
-            tem_tagalert_ref_doc, tem_tagalert_amb_doc = detectar_faixas_tagalert(texto_upper)
-            if "TAGALERT" in texto_upper and not tem_tagalert_ref_doc and not tem_tagalert_amb_doc:
-                tem_tagalert_amb_doc = True
-            tem_citotoxico = bool(CITOTOXICOS_REGEX.search(texto_upper)) or bool(CITOTOXICO_TEXTO_REGEX.search(texto_upper))
-            qtd_temptale = (1 if tem_temptale_doc else 0) + (1 if tem_citotoxico and tem_temptale_doc else 0)
-            qtd_tagalert_amb = 1 if tem_tagalert_amb_doc else 0
-            qtd_tagalert_ref = 1 if tem_tagalert_ref_doc else 0
-
-        tem_temptale = qtd_temptale > 0
-        tem_tagalert_amb = qtd_tagalert_amb > 0
-        tem_tagalert_ref = qtd_tagalert_ref > 0
-
-        cidade_destino = "NÃO IDENTIFICADA"
-        linhas = texto_upper.split('\n')
-        for i, linha in enumerate(linhas):
-            if any(term in linha for term in ["SHIP TO", "SÃO PAULO", "SAO PAULO"]):
-                for j in range(max(0, i-2), min(len(linhas), i+6)):
-                    if any(c in linhas[j] for c in ["NATAL", "RIO DE JANEIRO", "CURITIBA", "BELO HORIZONTE", "PORTO ALEGRE", "SALVADOR", "BRASILIA", "SÃO PAULO", "SAO PAULO", "CAMPINAS", "RIBEIRAO PRETO", "JAU", "SAO JOSE"]):
-                        cidade_destino = "SÃO PAULO (CAPITAL)" if "PAULO" in linhas[j] else linhas[j].strip(); break
-
-        is_capital = "SÃO PAULO (CAPITAL)" in cidade_destino and not any(exc in cidade_destino for exc in ["JAÚ", "RIO PRETO", "RIBEIRÃO", "CAMPOS"])
-
-        st.success("✅ Documento processado com sucesso.")
-
-        c1, c2, c3 = st.columns(3)
-        with c1: st.markdown(card_metrica("Destino", cidade_destino), unsafe_allow_html=True)
-        with c2: st.markdown(card_metrica("Protocolo / Estudo", estudo_encontrado), unsafe_allow_html=True)
-        with c3: st.markdown(card_metrica("TE Correspondente", te_resultado), unsafe_allow_html=True)
-        st.write("")
-
-        st.markdown("### 📦 Separação e Baixa de Estoque")
-
-        # Identidade estável deste upload (evita duplicar a baixa se a página
-        # recarregar com o mesmo PDF ainda anexado).
-        arquivo_id = getattr(arquivo_pdf, "file_id", None) or f"{arquivo_pdf.name}_{arquivo_pdf.size}"
-        registro_existente = st.session_state.baixas_registradas.get(arquivo_id)
-
-        if registro_existente:
-            st.session_state.alocacao_pendente = False
-            ids_utilizados = registro_existente["itens"]
-            st.success(
-                f"✅ Baixa já registrada para este Packing List — **DEL# {registro_existente['delivery_number']}** "
-                f"em {registro_existente['data_uso']}."
+            st.markdown(
+                "<div style='font-size:12px; color:#92400e; background:#fff7ed; border:1px solid #fdba74; "
+                "border-radius:6px; padding:6px 10px; margin:6px 0;'>📎 <b>Ficha de segurança obrigatória</b> "
+                "para a(s) medicação(ões) escolhida(s):</div>",
+                unsafe_allow_html=True
             )
-            for p in ids_utilizados:
-                st.markdown(f"- **{p['label']}** ➔ Palete: {p['palete']} | ID: {p['id_est']} | Série: {p['serie']}")
-            st.caption("Para dar baixa em um novo envio, envie um novo arquivo PDF acima.")
-        else:
-            ids_utilizados = []
-
-            if df_estoque is not None and not df_estoque.empty:
-                df_estoque_temp = df_estoque.copy()
-                def allocate_logger(nome_busca, label):
-                    filtro = df_estoque_temp[
-                        df_estoque_temp['Descricao_Clean'].str.contains(nome_busca, na=False)
-                    ]
-                    if not filtro.empty:
-                        item = filtro.iloc[0]
-                        df_estoque_temp.drop(item.name, inplace=True)
-
-                        serie = next((str(item[c]) for c in item.index if "SERIE" in c.upper() or "SÉRIE" in c.upper()), str(item.iloc[7]) if len(item)>7 else "N/A")
-                        ids_utilizados.append({
-                            "label": label,
-                            "palete": str(item.get('Palete', 'N/A')).strip(),
-                            "id_est": str(item.get('Identificacao Estoque', item.get('Identificacao Estoque', 'N/A'))).strip(),
-                            "serie": serie
-                        })
-                        st.info(f"**{label}** alocado ➔ Palete: {item.get('Palete', 'N/A')} | ID: {item.get('Identificacao Estoque', 'N/A')} | Série: {serie}")
-                    else:
-                        st.warning(f"⚠️ **{label}**: Sem saldo disponível no estoque!")
-
-                # Aloca exatamente a quantidade de cada logger que os itens realmente precisam.
-                for i in range(qtd_temptale):
-                    rotulo = "TempTale Ambiente" if qtd_temptale == 1 else f"TempTale Ambiente ({i + 1}/{qtd_temptale})"
-                    allocate_logger("TEMPTALE", rotulo)
-                for i in range(qtd_tagalert_amb):
-                    rotulo = "Tag Alert Ambiente" if qtd_tagalert_amb == 1 else f"Tag Alert Ambiente ({i + 1}/{qtd_tagalert_amb})"
-                    allocate_logger("TAGALERT 15-25", rotulo)
-                for i in range(qtd_tagalert_ref):
-                    rotulo = "Tag Alert Refrigerado" if qtd_tagalert_ref == 1 else f"Tag Alert Refrigerado ({i + 1}/{qtd_tagalert_ref})"
-                    allocate_logger("TAGALERT 2-8", rotulo)
-
-                if tem_citotoxico:
-                    st.markdown(
-                        "<div style='font-size:12px; color:#92400e; background:#fff7ed; border:1px solid #fdba74; "
-                        "border-radius:6px; padding:6px 10px; margin:6px 0;'>🧪 Medicação citotóxica identificada "
-                        "— por regra, essa carga segue em caixa separada (já refletido na quantidade de loggers acima).</div>",
-                        unsafe_allow_html=True
-                    )
-
-                # --- Fichas de segurança obrigatórias (citotóxicos) ---
-                fichas_encontradas = [
-                    (path, rotulo) for regex, path, rotulo in FICHAS_SEGURANCA if regex.search(texto_upper)
-                ]
-                if fichas_encontradas:
-                    st.markdown(
-                        "<div style='font-size:12px; color:#92400e; background:#fff7ed; border:1px solid #fdba74; "
-                        "border-radius:6px; padding:6px 10px; margin:6px 0;'>📎 <b>Ficha de segurança obrigatória "
-                        "no check-list</b> para a(s) medicação(ões) identificada(s) abaixo:</div>",
-                        unsafe_allow_html=True
-                    )
-                    cols_ficha = st.columns(len(fichas_encontradas))
-                    for col_ficha, (caminho_ficha, rotulo_ficha) in zip(cols_ficha, fichas_encontradas):
-                        with col_ficha:
-                            if os.path.exists(caminho_ficha):
-                                with open(caminho_ficha, "rb") as f_ficha:
-                                    st.download_button(
-                                        f"📄 Ficha — {rotulo_ficha}",
-                                        data=f_ficha.read(),
-                                        file_name=os.path.basename(caminho_ficha),
-                                        mime="application/pdf",
-                                        use_container_width=True,
-                                        key=f"ficha_{os.path.basename(caminho_ficha)}",
-                                    )
-                            else:
-                                st.warning(f"⚠️ Ficha de {rotulo_ficha} não encontrada no sistema.")
-
-                # Itens alocados e baixa não confirmada: trava a navegação.
-                st.session_state.alocacao_pendente = bool(ids_utilizados)
-
-                if ids_utilizados:
-                    st.markdown(
-                        "<div class='drs-alerta-pendente'>⚠️ Alocação pendente de confirmação — preencha o DEL# "
-                        "e clique em <b>Executar Baixa no Estoque</b> antes de sair desta página, "
-                        "ou os itens acima podem ser usados por outra pessoa.</div>",
-                        unsafe_allow_html=True
-                    )
-                    components.html(
-                        "<script>window.parent.onbeforeunload = function(e){ e.preventDefault(); e.returnValue = ''; return ''; };</script>",
-                        height=0
-                    )
-                else:
-                    components.html("<script>window.parent.onbeforeunload = null;</script>", height=0)
-
-                col_del, col_btn = st.columns([2, 1])
-                with col_del: delivery_number = st.text_input("DEL# (Delivery Number) para registro:")
-                with col_btn:
-                    st.write("")
-                    if st.button("💾 Executar Baixa no Estoque", use_container_width=True):
-                        if not delivery_number:
-                            st.error("❌ Preencha o DEL#.")
-                        else:
-                            webhook_url = st.secrets.get(
-                                "WEBHOOK_BAIXA_ESTOQUE",
-                                "https://script.google.com/macros/s/AKfycbzpwZC2LW7PQ1JGMkJIZD3Rxd4nv4pfEZ1QS1D9jDxQbt4Qf2hiCmv9dJ8pAJnBHJglug/exec"
+            cols_ficha = st.columns(len(fichas_encontradas))
+            for col_ficha, (caminho_ficha, rotulo_ficha) in zip(cols_ficha, fichas_encontradas):
+                with col_ficha:
+                    if os.path.exists(caminho_ficha):
+                        with open(caminho_ficha, "rb") as f_ficha:
+                            st.download_button(
+                                f"📄 Ficha — {rotulo_ficha}",
+                                data=f_ficha.read(),
+                                file_name=os.path.basename(caminho_ficha),
+                                mime="application/pdf",
+                                use_container_width=True,
+                                key=f"ficha_{os.path.basename(caminho_ficha)}_{chave}",
                             )
+                    else:
+                        st.warning(f"⚠️ Ficha de {rotulo_ficha} não encontrada no sistema.")
 
-                            payload = {
-                                "data_uso": datetime.today().strftime('%d/%m/%Y'),
-                                "delivery_number": delivery_number,
-                                "estudo": estudo_encontrado,
-                                "te": te_resultado,
-                                "cidade_destino": cidade_destino,
-                                "itens": [
-                                    {
-                                        "tipo": p["label"],
-                                        "palete": p["palete"],
-                                        "id_est": p["id_est"],
-                                        "serie": p["serie"]
-                                    } for p in ids_utilizados
-                                ]
-                            }
+    # --- 3) Separação no estoque e baixa ---
+    st.markdown("### 📦 Separação e Baixa de Estoque")
+    total_pedido = qtd_temptale + qtd_tagalert_amb + qtd_tagalert_ref
+    ids_utilizados = []
 
-                            try:
-                                req = urllib.request.Request(
-                                    webhook_url,
-                                    data=json.dumps(payload).encode('utf-8'),
-                                    headers={'Content-Type': 'application/json'}
-                                )
-                                resposta_bruta = urllib.request.urlopen(req, timeout=25).read().decode("utf-8")
-                                try:
-                                    resposta = json.loads(resposta_bruta)
-                                except ValueError:
-                                    resposta = {}
+    if total_pedido == 0:
+        # Nada pedido = nada retirado do estoque: navegação liberada.
+        st.session_state.alocacao_pendente = False
+        components.html("<script>window.parent.onbeforeunload = null;</script>", height=0)
+        st.info("Informe acima a quantidade de Tag Alert / TT4 para separar no estoque.")
 
-                                # O Apps Script responde HTTP 200 mesmo com erro interno,
-                                # por isso é preciso checar o campo "result".
-                                if resposta.get("result") != "success":
-                                    raise RuntimeError(
-                                        resposta.get("message", f"Resposta inesperada do servidor: {resposta_bruta[:300]}")
-                                    )
+    elif df_estoque is None or df_estoque.empty:
+        st.session_state.alocacao_pendente = False
+        st.warning("⚠️ Estoque indisponível no momento — não é possível alocar loggers automaticamente.")
 
-                                for p in ids_utilizados:
-                                    st.session_state.seriais_consumidos.add(str(p["serie"]).strip())
-                                    st.session_state.ids_consumidos.add(str(p["id_est"]).strip())
+    else:
+        df_estoque_temp = df_estoque.copy()
 
-                                st.session_state.baixas_registradas[arquivo_id] = {
-                                    "delivery_number": delivery_number,
-                                    "itens": ids_utilizados,
-                                    "data_uso": datetime.today().strftime('%d/%m/%Y %H:%M'),
-                                }
-                                st.session_state.alocacao_pendente = False
+        def allocate_logger(nome_busca, label):
+            filtro = df_estoque_temp[
+                df_estoque_temp['Descricao_Clean'].str.contains(nome_busca, na=False)
+            ]
+            if not filtro.empty:
+                item = filtro.iloc[0]
+                df_estoque_temp.drop(item.name, inplace=True)
 
-                                # Troca a "key" do uploader para limpar o PDF anexado.
-                                st.session_state.packing_uploader_key += 1
-
-                                st.cache_data.clear()
-                                itens_txt = ", ".join([p["label"] for p in ids_utilizados])
-                                st.success(f"✅ Baixa executada com sucesso! DEL# **{delivery_number}** usado para: {itens_txt}.")
-                                time.sleep(2)
-                                st.rerun()
-                            except Exception as ex:
-                                st.error(f"Erro ao atualizar planilha: {ex}")
+                serie = next((str(item[c]) for c in item.index if "SERIE" in c.upper() or "SÉRIE" in c.upper()), str(item.iloc[7]) if len(item) > 7 else "N/A")
+                ids_utilizados.append({
+                    "label": label,
+                    "palete": str(item.get('Palete', 'N/A')).strip(),
+                    "id_est": str(item.get('Identificacao Estoque', 'N/A')).strip(),
+                    "serie": serie
+                })
+                st.info(f"**{label}** alocado ➔ Palete: {item.get('Palete', 'N/A')} | ID: {item.get('Identificacao Estoque', 'N/A')} | Série: {serie}")
             else:
-                st.warning("⚠️ Estoque indisponível no momento — não é possível alocar loggers automaticamente.")
+                st.warning(f"⚠️ **{label}**: Sem saldo disponível no estoque!")
 
-        st.markdown("### 📋 Dados para Restrição e Particularidades")
-        val_depositante = "056998982001260"
-        val_palete = " | ".join([p["palete"] for p in ids_utilizados]) or "N/A"
-        val_id = " | ".join([p["id_est"] for p in ids_utilizados]) or "N/A"
-        val_te = te_resultado
+        for i in range(qtd_temptale):
+            rotulo = "TempTale Ambiente" if qtd_temptale == 1 else f"TempTale Ambiente ({i + 1}/{qtd_temptale})"
+            allocate_logger("TEMPTALE", rotulo)
+        for i in range(qtd_tagalert_amb):
+            rotulo = "Tag Alert Ambiente" if qtd_tagalert_amb == 1 else f"Tag Alert Ambiente ({i + 1}/{qtd_tagalert_amb})"
+            allocate_logger("TAGALERT 15-25", rotulo)
+        for i in range(qtd_tagalert_ref):
+            rotulo = "Tag Alert Refrigerado" if qtd_tagalert_ref == 1 else f"Tag Alert Refrigerado ({i + 1}/{qtd_tagalert_ref})"
+            allocate_logger("TAGALERT 2-8", rotulo)
 
-        c_esq, c_dir = st.columns(2)
-        with c_esq:
-            linha_copia("DEPOSITANTE", val_depositante)
-            linha_copia("PALETE", val_palete)
-        with c_dir:
-            linha_copia("ID ITEM", val_id)
-            linha_copia("TE DO ESTUDO", val_te)
+        # Itens alocados e baixa não confirmada: trava a navegação.
+        st.session_state.alocacao_pendente = bool(ids_utilizados)
 
-        # --- CHECKLIST DE PARTICULARIDADES (NOVO PADRÃO) ---
-        st.markdown("### ✅ Checklist de Particularidades (novo padrão)")
-        renderizar_checklist_particularidades(
-            texto_upper, arquivo_id,
-            qtd_temptale, qtd_tagalert_amb, qtd_tagalert_ref, tem_citotoxico,
-        )
-
-        st.markdown("### ⏱️ SLA e Prazos Operacionais")
-        prazo_maximo = somar_dias_uteis(data_recebimento, 7)
-        data_limite_doc = somar_dias_uteis(data_recebimento, 2)
-
-        if tem_tagalert_ref and not is_capital:
-            data_entrega = somar_dias_uteis(data_limite_doc, 2)
-            st.warning(f"🚨 **ALERTA REFRIGERADO (FLY):** Validade 96h ativada. Entrega sugerida: {data_entrega.strftime('%d/%m/%Y')}")
+        if ids_utilizados:
+            st.markdown(
+                "<div class='drs-alerta-pendente'>⚠️ Alocação pendente de confirmação — preencha o DEL# "
+                "e clique em <b>Executar Baixa no Estoque</b> antes de sair desta página, "
+                "ou os itens acima podem ser usados por outra pessoa.</div>",
+                unsafe_allow_html=True
+            )
+            components.html(
+                "<script>window.parent.onbeforeunload = function(e){ e.preventDefault(); e.returnValue = ''; return ''; };</script>",
+                height=0
+            )
         else:
-            st.info(f"✅ **FLUXO PADRÃO.** Prazo DOC: {data_limite_doc.strftime('%d/%m/%Y')} | Limite Final: {prazo_maximo.strftime('%d/%m/%Y')}")
+            components.html("<script>window.parent.onbeforeunload = null;</script>", height=0)
+
+        col_del, col_est = st.columns(2)
+        with col_del:
+            delivery_number = st.text_input("DEL# (Delivery Number) para registro:", key=f"tags_del_{chave}")
+        with col_est:
+            estudo_manual = st.text_input("Estudo / Protocolo (opcional):", key=f"tags_estudo_{chave}")
+
+        col_btn, col_limpar = st.columns(2)
+        with col_btn:
+            executar_baixa = st.button("💾 Executar Baixa no Estoque", use_container_width=True, disabled=not ids_utilizados)
+        with col_limpar:
+            if st.button("🧹 Limpar pedido", use_container_width=True):
+                st.session_state.tags_form_key += 1
+                st.session_state.alocacao_pendente = False
+                st.rerun()
+
+        if executar_baixa:
+            if not delivery_number:
+                st.error("❌ Preencha o DEL#.")
+            else:
+                webhook_url = st.secrets.get(
+                    "WEBHOOK_BAIXA_ESTOQUE",
+                    "https://script.google.com/macros/s/AKfycbzpwZC2LW7PQ1JGMkJIZD3Rxd4nv4pfEZ1QS1D9jDxQbt4Qf2hiCmv9dJ8pAJnBHJglug/exec"
+                )
+
+                payload = {
+                    "data_uso": datetime.today().strftime('%d/%m/%Y'),
+                    "delivery_number": delivery_number,
+                    "estudo": estudo_manual.strip() or "N/A",
+                    "te": "N/A",
+                    "cidade_destino": "N/A",
+                    "itens": [
+                        {
+                            "tipo": p["label"],
+                            "palete": p["palete"],
+                            "id_est": p["id_est"],
+                            "serie": p["serie"]
+                        } for p in ids_utilizados
+                    ]
+                }
+
+                try:
+                    req = urllib.request.Request(
+                        webhook_url,
+                        data=json.dumps(payload).encode('utf-8'),
+                        headers={'Content-Type': 'application/json'}
+                    )
+                    resposta_bruta = urllib.request.urlopen(req, timeout=25).read().decode("utf-8")
+                    try:
+                        resposta = json.loads(resposta_bruta)
+                    except ValueError:
+                        resposta = {}
+
+                    # O Apps Script responde HTTP 200 mesmo com erro interno,
+                    # por isso é preciso checar o campo "result".
+                    if resposta.get("result") != "success":
+                        raise RuntimeError(
+                            resposta.get("message", f"Resposta inesperada do servidor: {resposta_bruta[:300]}")
+                        )
+
+                    for p in ids_utilizados:
+                        st.session_state.seriais_consumidos.add(str(p["serie"]).strip())
+                        st.session_state.ids_consumidos.add(str(p["id_est"]).strip())
+
+                    st.session_state.alocacao_pendente = False
+                    st.session_state.tags_form_key += 1  # limpa o pedido para o próximo
+
+                    st.cache_data.clear()
+                    itens_txt = ", ".join([p["label"] for p in ids_utilizados])
+                    st.success(f"✅ Baixa executada com sucesso! DEL# **{delivery_number}** usado para: {itens_txt}.")
+                    time.sleep(2)
+                    st.rerun()
+                except Exception as ex:
+                    st.error(f"Erro ao atualizar planilha: {ex}")
+
+        # --- Dados para copiar (palete / ID dos loggers separados) ---
+        if ids_utilizados:
+            st.markdown("### 📋 Dados para Restrição")
+            val_palete = " | ".join([p["palete"] for p in ids_utilizados]) or "N/A"
+            val_id = " | ".join([p["id_est"] for p in ids_utilizados]) or "N/A"
+            c_esq, c_dir = st.columns(2)
+            with c_esq:
+                linha_copia("DEPOSITANTE", "056998982001260")
+                linha_copia("PALETE", val_palete)
+            with c_dir:
+                linha_copia("ID ITEM", val_id)
 
 # ==========================================
 # PÁGINA: BMS BRASIL - SOLICITAÇÕES
@@ -1065,57 +864,6 @@ elif st.session_state.pagina_atual == "bms_brasil":
             renderizar_checklist_brasil(
                 texto_brasil_upper, arquivo_id_brasil, tem_ref_brasil, tem_amb_brasil, categoria_brasil,
             )
-
-# ==========================================
-# PÁGINA: GERADOR DE E-MAIL (GR)
-# ==========================================
-elif st.session_state.pagina_atual == "email":
-
-    banner(
-        "📧 Gerador de E-mail (GR)",
-        "Preencha os dados do recebimento para montar o e-mail de Goods Receipt (GR) e copie o assunto, "
-        "os destinatários e o corpo já formatados.",
-    )
-
-    if "email_uploader_key" not in st.session_state:
-        st.session_state.email_uploader_key = 0
-    if "email_dados_extraidos" not in st.session_state:
-        st.session_state.email_dados_extraidos = None
-
-    col_email_up, col_email_limpar = st.columns([3, 1])
-    with col_email_up:
-        pdf_gr = st.file_uploader(
-            "📎 Envie a Packing List (PDF) para preencher automaticamente Delivery, Protocol, Order e os itens abaixo",
-            type=["pdf"],
-            key=f"email_pdf_{st.session_state.email_uploader_key}",
-        )
-    with col_email_limpar:
-        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        if st.button("🗑️ Limpar PDF", key="email_limpar_btn", use_container_width=True):
-            st.session_state.email_uploader_key += 1
-            st.session_state.email_dados_extraidos = None
-            st.rerun()
-
-    if pdf_gr is not None and st.session_state.email_dados_extraidos is None:
-        with st.spinner("🔎 Lendo a Packing List (pode levar alguns segundos se for um PDF escaneado)..."):
-            st.session_state.email_dados_extraidos = extrair_dados_packing_para_email(pdf_gr)
-
-    dados_gr = st.session_state.email_dados_extraidos
-    if dados_gr:
-        qtd_itens = len(dados_gr["itens"])
-        if dados_gr["delivery"] or dados_gr["protocolo"] or dados_gr["order"] or qtd_itens:
-            st.success(
-                f"✅ PDF lido — Delivery **{dados_gr['delivery'] or '—'}**, Protocol **{dados_gr['protocolo'] or '—'}**, "
-                f"Order **{dados_gr['order'] or '—'}**, {qtd_itens} item(ns) encontrado(s). "
-                f"**Confira os campos abaixo antes de gerar o e-mail** — a leitura de PDF escaneado ocasionalmente erra um dígito. "
-                f"Brazilian Invoice e CESV continuam manuais."
-            )
-        else:
-            st.warning("⚠️ Não consegui identificar os campos automaticamente neste PDF — preencha manualmente abaixo.")
-    else:
-        st.caption("Nenhum PDF lido ainda — os campos abaixo podem ser preenchidos manualmente, como hoje.")
-
-    components.html(montar_html_gerador(dados_gr), height=1450, scrolling=True)
 
 # ==========================================
 # PÁGINA: TABELA DE PROGRAMAÇÃO DE COLETA E ENTREGA (BMS / IQVIA)
